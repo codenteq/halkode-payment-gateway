@@ -2,83 +2,88 @@
 
 namespace Webkul\Halkode\Listeners;
 
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
-use Webkul\Admin\Listeners\Base;
-use Webkul\Admin\Mail\Order\RefundedNotification;
+use Webkul\Halkode\Http\Controllers\CommissionRateController;
 use Webkul\Halkode\Payment\Halkode;
 
-class Refund extends Base
+class Refund
 {
     /**
-     * Create a new controller instance.
+     * Create a new listener instance.
      *
      * @return void
      */
     public function __construct(
-        protected Halkode $halkode
+        protected Halkode $halkode,
+        protected CommissionRateController $commissionRateController
     ) {
         //
     }
 
     /**
-     * After order is created
+     * After refund is created.
      */
     public function afterCreated(\Webkul\Sales\Contracts\Refund $refund): void
     {
         $this->refundOrder($refund);
-
-        try {
-            if (! core()->getConfigData('emails.general.notifications.emails.general.notifications.new_refund')) {
-                return;
-            }
-
-            $this->prepareMail($refund, new RefundedNotification($refund));
-        } catch (\Exception $e) {
-            report($e);
-        }
     }
 
     /**
-     * Get token to verify the merchant
+     * Get token to verify the merchant.
      */
     public function getToken(): string
     {
-        return Cache::remember('halkode_token', 3500, function () {
-            $response = Http::timeout(20)->post($this->halkode->getPaymentUrl() . '/api/token', [
-                'app_id'     => $this->halkode->getApplicationKey(),
-                'app_secret' => $this->halkode->getAppSecret(),
-            ]);
-
-            $json = $response->json();
-
-            return $json['data']['token'];
-        });
+        return $this->commissionRateController->getToken();
     }
 
     /**
-     * After Refund is created
+     * Process refund via Halk Öde API.
      */
     public function refundOrder(\Webkul\Sales\Contracts\Refund $refund): void
     {
         $order = $refund->order;
 
-        $token = $this->getToken();
+        if (! $order || $order->payment?->method !== 'halkode') {
+            return;
+        }
 
-        if ($order->payment->method === 'halkode') {
-            if ($refund->total_qty > 0) {
-                $response = Http::timeout(20)
-                    ->withToken($token)
-                    ->post($this->halkode->getPaymentUrl() . '/api/refund', [
-                        'merchant_key'   => $this->halkode->getMerchantKey(),
-                        'invoice_id'     => $order->payment->additional['invoice_id'],
-                        'amount'         => number_format($order->grand_total, 2, '.', ''),
-                    ]);
+        if ($refund->total_qty <= 0) {
+            return;
+        }
 
-                $json = $response->json();
+        $additional = $order->payment->additional;
 
-                logger()->info('Halkode Refund Response', $json);
-            }
+        if (is_string($additional)) {
+            $additional = json_decode($additional, true);
+        }
+
+        $invoiceId = is_array($additional) ? ($additional['invoice_id'] ?? null) : null;
+
+        if (empty($invoiceId)) {
+            logger()->warning('Halkode refund skipped: missing invoice_id', ['order_id' => $order->id]);
+
+            return;
+        }
+
+        try {
+            $token = $this->getToken();
+
+            $response = Http::timeout(20)
+                ->withToken($token)
+                ->acceptJson()
+                ->post($this->halkode->getPaymentUrl().'/api/refund', [
+                    'merchant_key' => $this->halkode->getMerchantKey(),
+                    'invoice_id'   => $invoiceId,
+                    'amount'       => number_format((float) $refund->grand_total, 2, '.', ''),
+                ]);
+
+            logger()->info('Halkode Refund Response', [
+                'order_id' => $order->id,
+                'status'   => $response->status(),
+                'body'     => $response->json() ?? $response->body(),
+            ]);
+        } catch (\Throwable $e) {
+            report($e);
         }
     }
 }
